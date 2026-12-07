@@ -73,6 +73,20 @@ static const uint8_t hevc_pel_weight[65] = { [2] = 0, [4] = 1, [6] = 2, [8] = 3,
  */
 
 /* free everything allocated  by pic_arrays_init() */
+static void intra_pred_noop(HEVCLocalContext *lc, const HEVCPPS *pps,
+                            int x0, int y0, int c_idx)
+{
+}
+
+static void add_residual_noop(uint8_t *dst, const int16_t *res, ptrdiff_t stride)
+{
+}
+
+static void put_pcm_noop(uint8_t *dst, ptrdiff_t stride, int width, int height,
+                         GetBitContext *gb, int pcm_bit_depth)
+{
+}
+
 static void pic_arrays_free(HEVCLayerContext *l)
 {
     av_freep(&l->sao);
@@ -781,6 +795,16 @@ static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
     ff_hevc_pred_init(&s->hpc,     sps->bit_depth);
     ff_hevc_dsp_init (&s->hevcdsp, sps->bit_depth);
     ff_videodsp_init (&s->vdsp,    sps->bit_depth);
+
+    if (s->mvs_only) {
+        /* Intra prediction and residual reconstruction write pixels only:
+         * nothing read by the syntax or by motion vector derivation. */
+        for (int i = 0; i < 4; i++) {
+            s->hpc.intra_pred[i]        = intra_pred_noop;
+            s->hevcdsp.add_residual[i]  = add_residual_noop;
+        }
+        s->hevcdsp.put_pcm = put_pcm_noop;
+    }
 
     l->sps    = av_refstruct_ref_c(sps);
     s->vps    = av_refstruct_ref_c(sps->vps);
@@ -2177,6 +2201,10 @@ static void hls_prediction_unit(HEVCLocalContext *lc,
 
     if (s->avctx->export_side_data & AV_CODEC_EXPORT_DATA_MVS)
         l->tab_pu[y_pu * min_pu_width + x_pu] = (nPbW >> 2) | (nPbH >> 2) << 8;
+
+    /* Motion compensation only produces pixels; the motion field is complete */
+    if (s->mvs_only)
+        return;
 
     if (current_mv.pred_flag & PF_L0) {
         ref0 = refPicList[0].ref[current_mv.ref_idx[0]];
@@ -3882,6 +3910,22 @@ static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
     if (ff_decode_skip_all_pixels(s->avctx))
         return 0;
 
+    /* An I slice carries no motion, so its slice data can be skipped once its
+     * part of the motion field reads as intra. That is simple to guarantee for
+     * a picture's first slice (clear the whole field); later I slices of a
+     * picture that mixes slice types are parsed as usual. */
+    if (s->mvs_only && s->sh.slice_type == HEVC_SLICE_I &&
+        s->sh.first_slice_in_pic_flag) {
+        memset(s->cur_frame->tab_mvf, 0, (size_t)pps->sps->min_pu_width *
+               pps->sps->min_pu_height * sizeof(*s->cur_frame->tab_mvf)); /* PF_INTRA */
+        s->mvs_only_skipped_slice = 1;
+        return 0;
+    }
+    if (s->mvs_only_skipped_slice && s->sh.slice_type == HEVC_SLICE_I &&
+        s->sh.dependent_slice_segment_flag)
+        return 0;
+    s->mvs_only_skipped_slice = 0;
+
     if (s->avctx->profile == AV_PROFILE_HEVC_SCC) {
         av_log(s->avctx, AV_LOG_ERROR,
                "SCC profile is not yet implemented in hevc native decoder.\n");
@@ -4124,6 +4168,8 @@ static int mvs_export_start(HEVCContext *s, HEVCLayerContext *l)
     const HEVCSPS *sps = l->sps;
     HEVCFrame *cur = l->cur_frame;
     size_t cells = (size_t)sps->min_pu_width * sps->min_pu_height;
+
+    s->mvs_only_skipped_slice = 0;
 
     if (s->avctx->export_side_data & AV_CODEC_EXPORT_DATA_MVS) {
         FrameDecodeData *fdd = cur->f->private_ref;
@@ -5352,6 +5398,9 @@ static av_cold void hevc_decode_flush(AVCodecContext *avctx)
 
 static const AVOption options[] = {
     { "apply_defdispwin", "Apply default display window from VUI", OFFSET(apply_defdispwin),
+        AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, PAR },
+    { "mvs_only", "Parse slices and derive motion vectors but skip pixel reconstruction "
+        "(output pictures are not valid images; use with +export_mvs)", OFFSET(mvs_only),
         AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, PAR },
     { "tile_interleave", "Decode tiled pictures in CTB row order to keep frame threading overlapped "
         "(-1: auto, 0: off, 1: force)", OFFSET(tile_interleave),

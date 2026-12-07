@@ -776,6 +776,9 @@ void ff_hevc_deblocking_boundary_strengths(HEVCLocalContext *lc, const HEVCLayer
     int boundary_upper, boundary_left;
     int i, j, bs;
 
+    if (s->mvs_only) /* boundary strengths are only read by the deblocking filter */
+        return;
+
     boundary_upper = y0 > 0 && !(y0 & 7);
     if (boundary_upper &&
         (((!lc->sh->slice_loop_filter_across_slices_enabled_flag || lc->slice_bs_defer) &&
@@ -943,6 +946,9 @@ void ff_hevc_ctb_edge_bs(HEVCLocalContext *lc, const HEVCLayerContext *l,
     const int ctb_size         = 1 << sps->log2_ctb_size;
     int i, bs;
 
+    if (s->mvs_only) /* boundary strengths are only read by the deblocking filter */
+        return;
+
     if ((lc->boundary_flags & edges & (BOUNDARY_UPPER_TILE | BOUNDARY_UPPER_SLICE)) && y0 > 0) {
         const RefPicList *rpl_top = (lc->boundary_flags & BOUNDARY_UPPER_SLICE) ?
                                     ff_hevc_get_ref_list(s->cur_frame, x0, y0 - 1) :
@@ -1015,7 +1021,8 @@ void ff_hevc_hls_filter(HEVCLocalContext *lc, const HEVCLayerContext *l,
         (s->avctx->skip_loop_filter >= AVDISCARD_BIDIR &&
          lc->sh->slice_type == HEVC_SLICE_B) ||
         (s->avctx->skip_loop_filter >= AVDISCARD_NONREF &&
-        ff_hevc_nal_is_nonref(s->first_nal_type)))
+        ff_hevc_nal_is_nonref(s->first_nal_type)) ||
+        s->mvs_only)
         skip = 1;
 
     if (!skip)

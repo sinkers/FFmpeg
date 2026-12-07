@@ -1285,7 +1285,7 @@ void ff_hevc_hls_residual_coding(HEVCLocalContext *lc, const HEVCPPS *pps,
         if (max_xy == 0)
             clear_rows = 0;
     }
-    if (clear_rows)
+    if (clear_rows && !s->mvs_only)
         memset(coeffs, 0, clear_rows * trafo_size * sizeof(int16_t));
 
     for (i = num_last_subset; i >= 0; i--) {
@@ -1560,6 +1560,10 @@ void ff_hevc_hls_residual_coding(HEVCLocalContext *lc, const HEVCPPS *pps,
             }
         }
     }
+
+    /* The coefficients are parsed; dequantised values are never read again */
+    if (s->mvs_only)
+        return;
 
     if (lc->cu.cu_transquant_bypass_flag) {
         if (explicit_rdpcm_flag || (sps->implicit_rdpcm_enabled &&
