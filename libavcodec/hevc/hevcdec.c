@@ -31,8 +31,10 @@
 #include "libavutil/container_fifo.h"
 #include "libavutil/film_grain_params.h"
 #include "libavutil/internal.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/md5.h"
 #include "libavutil/mem.h"
+#include "libavutil/motion_vector.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/stereo3d.h"
@@ -78,6 +80,7 @@ static void pic_arrays_free(HEVCLayerContext *l)
 
     av_freep(&l->skip_flag);
     av_freep(&l->tab_ct_depth);
+    av_freep(&l->tab_pu);
 
     av_freep(&l->tab_ipm);
     av_freep(&l->cbf_luma);
@@ -125,8 +128,9 @@ static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps)
 
     l->cbf_luma = av_malloc_array(sps->min_tb_width, sps->min_tb_height);
     l->tab_ipm  = av_mallocz(min_pu_size);
+    l->tab_pu   = av_calloc(min_pu_size, sizeof(*l->tab_pu));
     l->is_pcm   = av_malloc_array(sps->min_pu_width + 1, sps->min_pu_height + 1);
-    if (!l->tab_ipm || !l->cbf_luma || !l->is_pcm)
+    if (!l->tab_ipm || !l->tab_pu || !l->cbf_luma || !l->is_pcm)
         goto fail;
 
     l->filter_slice_edges = av_mallocz(ctb_count);
@@ -2171,6 +2175,9 @@ static void hls_prediction_unit(HEVCLocalContext *lc,
         for (i = 0; i < nPbW >> sps->log2_min_pu_size; i++)
             tab_mvf[(y_pu + j) * min_pu_width + x_pu + i] = current_mv;
 
+    if (s->avctx->export_side_data & AV_CODEC_EXPORT_DATA_MVS)
+        l->tab_pu[y_pu * min_pu_width + x_pu] = (nPbW >> 2) | (nPbH >> 2) << 8;
+
     if (current_mv.pred_flag & PF_L0) {
         ref0 = refPicList[0].ref[current_mv.ref_idx[0]];
         if (!ref0 || !ref0->f)
@@ -4081,6 +4088,141 @@ static int is_prev_tid0_pic(const HEVCContext *s)
            s->nal_unit_type != HEVC_NAL_RASL_R;
 }
 
+/* Per-frame motion vectors waiting for the frame to be returned. The frame may
+ * be queued for output (and referenced) before it is decoded, so the side data
+ * is attached in a post-process callback, when the frame leaves the decoder. */
+typedef struct HEVCMVExport {
+    AVBufferRef *mvs;
+} HEVCMVExport;
+
+static void mvs_export_free(AVRefStructOpaque unused, void *obj)
+{
+    HEVCMVExport *e = obj;
+    av_buffer_unref(&e->mvs);
+}
+
+static int mvs_export_post_process(void *logctx, AVFrame *frame)
+{
+    const FrameDecodeData *fdd = frame->private_ref;
+    const HEVCMVExport *e = fdd->post_process_opaque;
+    AVBufferRef *buf;
+
+    if (!e->mvs)
+        return 0;
+    buf = av_buffer_ref(e->mvs);
+    if (!buf)
+        return AVERROR(ENOMEM);
+    if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_MOTION_VECTORS, buf)) {
+        av_buffer_unref(&buf);
+        return AVERROR(ENOMEM);
+    }
+    return 0;
+}
+
+static int mvs_export_start(HEVCContext *s, HEVCLayerContext *l)
+{
+    const HEVCSPS *sps = l->sps;
+    HEVCFrame *cur = l->cur_frame;
+    size_t cells = (size_t)sps->min_pu_width * sps->min_pu_height;
+
+    if (s->avctx->export_side_data & AV_CODEC_EXPORT_DATA_MVS) {
+        FrameDecodeData *fdd = cur->f->private_ref;
+        HEVCMVExport *e;
+
+        memset(l->tab_pu, 0, cells * sizeof(*l->tab_pu));
+        /* the post-process slot may be taken (LCEVC); then nothing is exported */
+        if (!fdd || fdd->post_process)
+            return 0;
+        e = av_refstruct_alloc_ext(sizeof(*e), 0, NULL, mvs_export_free);
+        if (!e)
+            return AVERROR(ENOMEM);
+        fdd->post_process_opaque = e;
+        fdd->post_process        = mvs_export_post_process;
+    }
+    return 0;
+}
+
+/* One AVMotionVector per prediction unit and reference list, from the
+ * picture's motion field: dst is the PU centre, src = dst + mv in luma
+ * samples, motion_scale 4 (quarter-sample). source is -1 when the reference
+ * picture precedes the current one in output order, +1 when it follows. */
+static int mvs_export_end(HEVCContext *s, HEVCLayerContext *l)
+{
+    const HEVCSPS *sps = l->sps;
+    const HEVCFrame *cur = l->cur_frame;
+    const HEVCPPS *pps = cur->pps;
+    const FrameDecodeData *fdd = cur->f->private_ref;
+    const int min_pu_width = sps->min_pu_width;
+    const int log2_min_pu  = sps->log2_min_pu_size;
+    const size_t cells     = (size_t)min_pu_width * sps->min_pu_height;
+    HEVCMVExport *e;
+    AVMotionVector *mv;
+    size_t nb = 0;
+
+    if (!(s->avctx->export_side_data & AV_CODEC_EXPORT_DATA_MVS) || !fdd ||
+        fdd->post_process != mvs_export_post_process)
+        return 0;
+    e = fdd->post_process_opaque;
+
+    for (size_t i = 0; i < cells; i++) {
+        /* most cells are not the top-left corner of a PU: skip empty runs */
+        if (!(i & 3) && i + 4 <= cells && !AV_RN64(&l->tab_pu[i])) {
+            i += 3;
+            continue;
+        }
+        if (l->tab_pu[i])
+            nb += (cur->tab_mvf[i].pred_flag & PF_L0) +
+                  !!(cur->tab_mvf[i].pred_flag & PF_L1);
+    }
+    if (!nb)
+        return 0;
+
+    av_buffer_unref(&e->mvs);
+    e->mvs = av_buffer_allocz(nb * sizeof(*mv)); /* no stale padding bytes */
+    if (!e->mvs)
+        return AVERROR(ENOMEM);
+    mv = (AVMotionVector *)e->mvs->data;
+
+    for (size_t i = 0; i < cells; i++) {
+            const MvField *f = &cur->tab_mvf[i];
+            int x0, y0, w, h, ctb_rs;
+            const RefPicList *rpl;
+
+            if (!(i & 3) && i + 4 <= cells && !AV_RN64(&l->tab_pu[i])) {
+                i += 3;
+                continue;
+            }
+            if (!l->tab_pu[i] || !(f->pred_flag & PF_BI))
+                continue;
+            x0 = (i % min_pu_width) << log2_min_pu;
+            y0 = (i / min_pu_width) << log2_min_pu;
+            w  = (l->tab_pu[i] & 0xff) << 2;
+            h  = (l->tab_pu[i] >> 8)   << 2;
+            ctb_rs = (y0 >> sps->log2_ctb_size) * sps->ctb_width +
+                     (x0 >> sps->log2_ctb_size);
+            rpl = cur->rpl_tab[pps->ctb_addr_rs_to_ts[ctb_rs]]->refPicList;
+
+            for (int lx = 0; lx < 2; lx++) {
+                if (!(f->pred_flag & (1 << lx)))
+                    continue;
+                mv->w            = w;
+                mv->h            = h;
+                mv->dst_x        = x0 + (w >> 1);
+                mv->dst_y        = y0 + (h >> 1);
+                mv->motion_x     = f->mv[lx].x;
+                mv->motion_y     = f->mv[lx].y;
+                mv->motion_scale = 4;
+                mv->src_x        = mv->dst_x + f->mv[lx].x / 4;
+                mv->src_y        = mv->dst_y + f->mv[lx].y / 4;
+                mv->source       = rpl[lx].list[f->ref_idx[lx]] > cur->poc ? 1 : -1;
+                mv->flags        = 0;
+                mv++;
+            }
+        }
+    av_assert1(mv == (AVMotionVector *)e->mvs->data + nb);
+    return 0;
+}
+
 static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
                             unsigned nal_idx)
 {
@@ -4258,6 +4400,12 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
 
     s->cur_frame->f->pict_type = 3 - s->sh.slice_type;
 
+    if (!s->avctx->hwaccel) {
+        ret = mvs_export_start(s, l);
+        if (ret < 0)
+            goto fail;
+    }
+
     ret = ff_hevc_output_frames(s, s->layers_active_decode, s->layers_active_output,
                                 sps->temporal_layer[sps->max_sub_layers - 1].num_reorder_pics,
                                 sps->temporal_layer[sps->max_sub_layers - 1].max_dec_pic_buffering, 0);
@@ -4366,6 +4514,12 @@ static int hevc_frame_end(HEVCContext *s, HEVCLayerContext *l)
     HEVCFrame *out = l->cur_frame;
     const AVFilmGrainParams *fgp;
     int ret;
+
+    if (!s->avctx->hwaccel) {
+        ret = mvs_export_end(s, l);
+        if (ret < 0)
+            return ret;
+    }
 
     if (out->needs_fg) {
         av_assert0(out->frame_grain->buf[0]);
