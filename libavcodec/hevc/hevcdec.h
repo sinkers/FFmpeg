@@ -561,6 +561,9 @@ typedef struct HEVCContext {
     int is_nalff;           ///< this flag is != 0 if bitstream is encapsulated
                             ///< as a format defined in 14496-15
     int apply_defdispwin;
+    /* Parse slices and derive motion vectors, skip pixel reconstruction */
+    int mvs_only;
+    int mvs_only_skipped_slice; ///< the current picture's I slice data was skipped
 
     // multi-layer AVOptions
     int         *view_ids;
