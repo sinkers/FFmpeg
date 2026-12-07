@@ -460,6 +460,10 @@ typedef struct HEVCLayerContext {
 
     //  CU
     uint8_t                *skip_flag;
+    /* Size of each prediction unit decoded in the current picture, stored at
+     * its top-left minimum-PU cell as (width >> 2) | (height >> 2) << 8;
+     * 0 elsewhere. Only maintained when motion vectors are exported. */
+    uint16_t               *tab_pu;
     uint8_t                *tab_ct_depth;
 
     // PU
